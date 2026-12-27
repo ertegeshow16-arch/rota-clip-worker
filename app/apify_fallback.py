@@ -4,21 +4,28 @@ Used only when the normal egress path (direct / BYO / tailscale) fails to read a
 operator configured both APIFY_ACTOR_ID and APIFY_TOKEN. The token is read from the environment
 (Cloud Run mounts it from Secret Manager secret "rota-apify-token"); it is never logged or returned.
 
-The actor is started through the Apify API and its default dataset is read. Because the current
-Rota test actor stores only subtitle sizes/snippets, the dataset item must carry the transcript to
-be useful: either "vtt" (WebVTT text) or "segments" ([{"start", "end", "text"}]). Items without a
-transcript are reported as unusable instead of silently producing an empty blueprint.
+The actor (rota-yt-residential-test) runs yt-dlp with player_client=web_embedded through Apify's
+residential proxy and stores one dataset item per video:
+  url, video_id, title, uploader, duration, description, chapters[{start_time,end_time,title}],
+  sub_lang, vtt_text (full WebVTT), vtt_chars, egress_ip (masked), status ("ok"/"partial"/"error"), error.
+Older actor outputs ("vtt", "segments", nested "subtitles"/"metadata") are still accepted.
+
+The run is started asynchronously and polled, so a slow residential run is not cut off by the
+synchronous endpoint's wait limit. Items without a transcript are reported as unusable instead of
+silently producing an empty blueprint.
 """
 from __future__ import annotations
 
 import json
 import os
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any
 
 API = "https://api.apify.com/v2"
+TERMINAL = {"SUCCEEDED", "FAILED", "ABORTED", "TIMED-OUT"}
 
 
 class ApifyFallbackError(RuntimeError):
@@ -39,38 +46,100 @@ def _scrub(text: str) -> str:
     return text.replace(tok, "[redacted]") if tok else text
 
 
-def fetch_watch(url: str, lang: str | None = None, timeout: int = 300) -> dict[str, Any]:
-    """Run the actor synchronously and return {"meta", "segments" | "vtt", "chapters"}."""
-    if not configured():
-        raise ApifyFallbackError("Apify fallback is not configured (APIFY_ACTOR_ID / APIFY_TOKEN)")
-    actor = urllib.parse.quote(os.environ["APIFY_ACTOR_ID"].replace("/", "~"), safe="~")
-    qs = urllib.parse.urlencode({"timeout": timeout, "format": "json"})
-    body = json.dumps({"urls": [url], "url": url, "mode": "blueprint", "lang": lang or "en",
-                       "include_transcript": True, "clip_seconds": 0}).encode()
+def _request(method: str, path: str, body: dict[str, Any] | None = None, timeout: float = 60) -> Any:
     req = urllib.request.Request(
-        f"{API}/acts/{actor}/run-sync-get-dataset-items?{qs}", data=body, method="POST",
+        f"{API}{path}", method=method,
+        data=json.dumps(body).encode() if body is not None else None,
         headers={"Authorization": f"Bearer {os.environ['APIFY_TOKEN']}", "Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout + 30) as resp:
-            items = json.loads(resp.read().decode("utf-8") or "[]")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
-        raise ApifyFallbackError(f"Apify actor run failed: HTTP {exc.code}") from None
+        raise ApifyFallbackError(f"Apify request failed: HTTP {exc.code}") from None
     except Exception as exc:  # noqa: BLE001
-        raise ApifyFallbackError(_scrub(f"Apify actor run failed: {type(exc).__name__}")) from None
+        raise ApifyFallbackError(_scrub(f"Apify request failed: {type(exc).__name__}")) from None
+    try:
+        return json.loads(raw) if raw else None
+    except ValueError:
+        raise ApifyFallbackError("Apify returned invalid JSON") from None
+
+
+def _run_actor(payload: dict[str, Any], timeout: int) -> list[Any]:
+    actor = urllib.parse.quote(os.environ["APIFY_ACTOR_ID"].replace("/", "~"), safe="~")
+    started = time.monotonic()
+    qs = urllib.parse.urlencode({"timeout": timeout})
+    run = (_request("POST", f"/acts/{actor}/runs?{qs}", payload) or {}).get("data") or {}
+    run_id, dataset = run.get("id"), run.get("defaultDatasetId")
+    if not run_id or not dataset:
+        raise ApifyFallbackError("Apify did not return a run id")
+    state = run.get("status")
+    while state not in TERMINAL:
+        if time.monotonic() - started > timeout + 15:
+            try:
+                _request("POST", f"/actor-runs/{run_id}/abort", timeout=20)
+            except ApifyFallbackError:
+                pass
+            raise ApifyFallbackError(f"Apify actor run timed out after {timeout}s")
+        time.sleep(3)
+        state = ((_request("GET", f"/actor-runs/{run_id}", timeout=30) or {}).get("data") or {}).get("status")
+    if state != "SUCCEEDED":
+        raise ApifyFallbackError(f"Apify actor run ended with status {state}")
+    items = _request("GET", f"/datasets/{dataset}/items?format=json&clean=1", timeout=60)
     if not isinstance(items, list):
         raise ApifyFallbackError("Apify dataset response is not a list")
+    return items
+
+
+def _transcript_of(it: dict[str, Any]) -> tuple[str | None, list[Any] | None]:
+    subs = it.get("subtitles") if isinstance(it.get("subtitles"), dict) else {}
+    vtt = it.get("vtt_text") or it.get("vtt") or subs.get("vtt") or subs.get("vtt_text")
+    segments = it.get("segments") or subs.get("segments")
+    return (vtt if isinstance(vtt, str) and vtt.strip() else None,
+            segments if isinstance(segments, list) and segments else None)
+
+
+def _meta_of(it: dict[str, Any]) -> dict[str, Any]:
+    nested = it.get("metadata") if isinstance(it.get("metadata"), dict) else {}
+    pick = lambda *keys: next((src.get(k) for k in keys for src in (it, nested) if src.get(k) not in (None, "")), None)
+    vid = pick("video_id", "id")
+    return {
+        "id": vid,
+        "video_id": vid,
+        "title": pick("title"),
+        "channel": pick("channel", "uploader"),
+        "uploader": pick("uploader", "channel"),
+        "duration": pick("duration", "duration_seconds"),
+        "upload_date": pick("upload_date"),
+        "description": (pick("description") or "")[:2000],
+        "webpage_url": pick("webpage_url", "url"),
+    }
+
+
+def fetch_watch(url: str, lang: str | None = None, timeout: int = 300) -> dict[str, Any]:
+    """Run the actor and return {"meta", "vtt" | "segments", "chapters", "sub_lang", ...}."""
+    if not configured():
+        raise ApifyFallbackError("Apify fallback is not configured (APIFY_ACTOR_ID / APIFY_TOKEN)")
+    payload = {"url": url, "urls": [url], "languages": [lang or "en"], "lang": lang or "en",
+               "mode": "blueprint", "include_transcript": True, "clip_seconds": 0}
+    items = _run_actor(payload, timeout)
+    problems: list[str] = []
     for it in items:
         if not isinstance(it, dict) or it.get("kind"):
             continue
-        subs = it.get("subtitles") if isinstance(it.get("subtitles"), dict) else {}
-        vtt = it.get("vtt") or subs.get("vtt")
-        segments = it.get("segments") or subs.get("segments")
+        vtt, segments = _transcript_of(it)
         if not vtt and not segments:
+            if it.get("error"):
+                problems.append(_scrub(str(it["error"]))[:300])
+            elif it.get("status"):
+                problems.append(f"status {it.get('status')}")
             continue
-        meta = it.get("metadata") if isinstance(it.get("metadata"), dict) else {}
-        meta = {k: v for k, v in meta.items() if k in {
-            "video_id", "title", "channel", "duration_seconds", "duration", "webpage_url", "description", "chapters"}}
-        meta.setdefault("video_id", it.get("video_id"))
-        return {"meta": meta, "vtt": vtt, "segments": segments,
-                "chapters": it.get("chapters") or meta.get("chapters")}
-    raise ApifyFallbackError("Apify actor returned no transcript (dataset items lack 'vtt' or 'segments')")
+        chapters = it.get("chapters") or (it.get("metadata") or {}).get("chapters") if isinstance(it.get("metadata") or {}, dict) else it.get("chapters")
+        egress = it.get("egress") if isinstance(it.get("egress"), dict) else {}
+        return {"meta": _meta_of(it), "vtt": vtt, "segments": segments,
+                "chapters": chapters if isinstance(chapters, list) else None,
+                "sub_lang": it.get("sub_lang"), "sub_auto_generated": it.get("sub_auto_generated"),
+                "vtt_chars": it.get("vtt_chars") or (len(vtt) if vtt else None),
+                "egress_ip": it.get("egress_ip") or egress.get("ip_masked"),
+                "egress_country": egress.get("country"), "player_client": it.get("player_client")}
+    detail = f" ({'; '.join(problems)})" if problems else ""
+    raise ApifyFallbackError("Apify actor returned no transcript (dataset items lack 'vtt_text' or 'segments')" + detail)

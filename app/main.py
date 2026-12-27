@@ -590,7 +590,12 @@ def _blueprint(req: BlueprintRequest, workdir: str) -> dict[str, Any]:
                 segs = [s for s in fb["segments"] if isinstance(s, dict)]
             elif fb.get("vtt"):
                 segs = _vtt_segments(str(fb["vtt"]))
-            egress = {"mode": "apify-residential", "actor_id": apify_fallback.status()["actor_id"]}
+            lang = fb.get("sub_lang") or lang
+            if fb.get("sub_auto_generated") is not None:
+                is_auto = bool(fb.get("sub_auto_generated"))
+            egress = {"mode": "apify-residential", "actor_id": apify_fallback.status()["actor_id"],
+                      "egress_ip": fb.get("egress_ip"), "country": fb.get("egress_country"),
+                      "player_client": fb.get("player_client")}
             fallback_note = None
         except apify_fallback.ApifyFallbackError as exc:
             fallback_note = f"{fallback_note or ''} | {exc}".strip(" |")
@@ -603,6 +608,7 @@ def _blueprint(req: BlueprintRequest, workdir: str) -> dict[str, Any]:
                          "segments": len(segs)},
     )
     out["egress"] = egress
+    out["egress_source"] = egress.get("mode")
     if fallback_note:
         out["warning"] = proxy.scrub(fallback_note, choice.url)
     out["next_steps"] = {
