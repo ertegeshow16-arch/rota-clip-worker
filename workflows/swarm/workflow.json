@@ -1,0 +1,15 @@
+{
+  "name": "rota-repo-swarm-review",
+  "description": "Dynamic workflow: repo-backed reviewer agents review rota-clip-worker in parallel, a review lead consolidates, the vault scribe records the result.",
+  "entry": "workflow.py",
+  "args_schema": {
+    "type": "object",
+    "properties": {
+      "output": {
+        "type": "string",
+        "description": "Vault note the scribe writes",
+        "default": "vault/04-Swarm-Review.md"
+      }
+    }
+  }
+}

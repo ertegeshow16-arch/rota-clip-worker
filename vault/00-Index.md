@@ -5,5 +5,6 @@ Kişisel ev-modem çıkışlı (Tailscale Exit Node) Cloud Run klip işçisi. We
 - [[01-Architecture]] — bileşenler ve istek akışı
 - [[02-Budget-and-GCP]] — GCP denetim sonucu, bütçe, maliyet tahmini
 - [[03-Decisions]] — alınan kararlar ve açık sorular
+- [[04-Swarm-Review]] — çoklu ajan mimari, güvenlik, sadelik ve DX denetimi
 
 Kural: Bu klasör ajanların ortak hafızasıdır. Kısa tut; uzun logları buraya yazma.

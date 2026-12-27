@@ -1,0 +1,21 @@
+/swarm
+
+Run a REAL native Antigravity swarm on this workspace (/workspace/rota-clip-worker) using the repo-backed custom agents wired in .agents/agents/. You are the coordinator: do not review code yourself, delegate to workers.
+
+Goal: a read-only multi-agent review of rota-clip-worker, recorded in the vault.
+
+Rules:
+- Read .agents/rules/rota-swarm.md for the roster.
+- Use only Gemini models (leave model off so workers inherit yours).
+- READ-ONLY on app/, Dockerfile, entrypoint.sh, deploy/. Another worker may be editing app/main.py and Dockerfile right now; nobody may modify them.
+- Do not deploy, do not touch GCP, do not git commit or push.
+- Keep the swarm lean. Do not add narrator or monitor unless required.
+
+Workers to add (name -> custom agent role to embody; each worker must first read its role file and follow it):
+1. architect -> .agents/agents/ecc-architect/agent.md (ECC). Review architecture: README.md, vault/01-Architecture.md, app/*.py. Owns nothing; read-only. Post [done] with up to 6 findings (file:line).
+2. security -> .agents/agents/ecc-security-reviewer/agent.md (ECC). Review app/*.py for secrets, auth, SSRF, injection. Read-only. Post [done] with up to 6 findings.
+3. simplicity -> .agents/agents/karpathy-simplicity-reviewer/agent.md (Karpathy guidelines) and also apply .agents/agents/ponytail-simplicity-reviewer/agent.md. Read-only. Post [done] with up to 6 findings.
+4. dx -> .agents/agents/impeccable-finish-reviewer/agent.md (Impeccable). Review README.md, vault/, and the MCP/OpenAPI developer experience. Read-only. Post [done] with up to 6 findings.
+5. scribe -> .agents/agents/obsidian-vault-scribe/agent.md (Obsidian skills). Wait until architect, security, simplicity and dx have all posted [done]. Then consolidate their findings (verify each against the files, drop duplicates), and write vault/04-Swarm-Review.md as an Obsidian note: YAML frontmatter (title, date 2026-12-27, swarm members with their source repo), a table of members, ranked findings with file:line, and wikilinks to [[00-Index]], [[01-Architecture]], [[03-Decisions]]. Also add a single link line to vault/00-Index.md pointing to [[04-Swarm-Review]]. The scribe writes ONLY those two vault files. Post [done] with the path.
+
+When the scribe posts [done], reply with a short summary listing each worker, the role file it used, and what it produced.
