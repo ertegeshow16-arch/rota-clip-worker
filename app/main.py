@@ -34,7 +34,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from app import db, proxy, storage
 
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.3.0"
 MAX_CLIP_SECONDS = int(os.environ.get("MAX_CLIP_SECONDS", "600"))
 MAX_HEIGHT = int(os.environ.get("MAX_HEIGHT", "1080"))
 JOB_TIMEOUT = int(os.environ.get("JOB_TIMEOUT_SECONDS", "1500"))
@@ -152,6 +152,54 @@ def _run(cmd: list[str], cwd: str | None = None, timeout: int = JOB_TIMEOUT) -> 
     return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, check=False)
 
 
+
+def _cascade_clients() -> list[str]:
+    raw = os.environ.get("YTDLP_CLIENT_CASCADE", "default,mweb,web_embedded")
+    clients = [c.strip() for c in raw.split(",") if c.strip()]
+    return clients or ["default"]
+
+
+def _with_player_client(cmd: list[str], client: str) -> list[str]:
+    """Return a copy of a yt-dlp command pinned to one YouTube player client."""
+    if client in ("", "default"):
+        return list(cmd)
+    out = list(cmd)
+    arg = f"youtube:player_client={client}"
+    if "--extractor-args" in out:
+        i = out.index("--extractor-args")
+        existing = out[i + 1]
+        if "player_client=" in existing:
+            return out
+        out[i + 1] = f"{existing};{arg}" if existing else arg
+    else:
+        out += ["--extractor-args", arg]
+    return out
+
+
+def _run_ytdlp(cmd: list[str], cwd: str | None = None, timeout: int = JOB_TIMEOUT,
+              ok=None) -> subprocess.CompletedProcess[str]:
+    """Run yt-dlp, retrying YouTube player clients that still work from datacenter IPs.
+
+    Measured 2026-12-27: default / android_vr / tv clients are bot-gated, while
+    player_client=mweb and web_embedded still return metadata and downloadable
+    progressive formats without a third-party proxy. Tailscale and BYO proxy
+    remain available as egress fallbacks and are preserved on every attempt.
+    """
+    if not cmd or Path(cmd[0]).name != "yt-dlp":
+        return _run(cmd, cwd=cwd, timeout=timeout)
+    pinned = "--extractor-args" in cmd and "player_client=" in cmd[cmd.index("--extractor-args") + 1]
+    clients = ["default"] if pinned else _cascade_clients()
+    last: subprocess.CompletedProcess[str] | None = None
+    for client in clients:
+        last = _run(_with_player_client(cmd, client), cwd=cwd, timeout=timeout)
+        succeeded = last.returncode == 0 if ok is None else ok(last)
+        if succeeded:
+            if client != "default":
+                last.stderr = (last.stderr or "") + f"\n[rota] youtube player_client={client} succeeded\n"
+            return last
+    assert last is not None
+    return last
+
 def _tail(text: str, n: int = 15) -> str:
     return "\n".join((text or "").strip().splitlines()[-n:])
 
@@ -182,7 +230,7 @@ def _choose(req: Any) -> proxy.ProxyChoice:
 
 
 def _probe_info(url: str, workdir: str, choice: proxy.ProxyChoice) -> dict[str, Any]:
-    cp = _run(_ytdlp_base(choice) + ["--skip-download", "--dump-single-json", url], cwd=workdir, timeout=120)
+    cp = _run_ytdlp(_ytdlp_base(choice) + ["--skip-download", "--dump-single-json", url], cwd=workdir, timeout=120)
     if cp.returncode != 0:
         raise RuntimeError("yt-dlp metadata failed: " + proxy.scrub(_tail(cp.stderr), choice.url))
     return json.loads(cp.stdout)
@@ -279,7 +327,7 @@ def _fetch_subtitles(url: str, langs: list[str], workdir: str, choice: proxy.Pro
     wanted = ",".join(f"{l}.*" if "." not in l else l for l in langs)
     cmd = _ytdlp_base(choice) + ["--skip-download", "--write-subs", "--write-auto-subs", "--sub-langs", wanted,
                                  "--sub-format", "vtt", "-o", str(subdir / "%(id)s.%(ext)s"), url]
-    _run(cmd, cwd=workdir, timeout=300)
+    _run_ytdlp(cmd, cwd=workdir, timeout=300, ok=lambda cp: any(subdir.glob("*.vtt")))
     vtts = sorted(subdir.glob("*.vtt"))
     if not vtts and info is not None:
         # Fall back to any available language (manual first, then automatic).
@@ -290,7 +338,7 @@ def _fetch_subtitles(url: str, langs: list[str], workdir: str, choice: proxy.Pro
         if fallback:
             cmd = _ytdlp_base(choice) + ["--skip-download", "--write-subs", "--write-auto-subs", "--sub-langs",
                                          fallback[0], "--sub-format", "vtt", "-o", str(subdir / "%(id)s.%(ext)s"), url]
-            _run(cmd, cwd=workdir, timeout=300)
+            _run_ytdlp(cmd, cwd=workdir, timeout=300, ok=lambda cp: any(subdir.glob("*.vtt")))
             vtts = sorted(subdir.glob("*.vtt"))
     if not vtts:
         return None, None, False
@@ -353,7 +401,7 @@ def _clip(req: ClipRequest, workdir: str) -> dict[str, Any]:
         "--download-sections", section, "--force-keyframes-at-cuts",
         "--merge-output-format", "mp4", "-o", out, req.url,
     ]
-    cp = _run(cmd, cwd=workdir)
+    cp = _run_ytdlp(cmd, cwd=workdir, ok=lambda cp: cp.returncode == 0 and _largest_media(Path(workdir)) is not None)
     media = _largest_media(Path(workdir))
     if cp.returncode != 0 or media is None:
         raise RuntimeError("yt-dlp clip failed: " + proxy.scrub(_tail(cp.stderr), choice.url))
@@ -385,7 +433,7 @@ def _audio(req: AudioRequest, workdir: str) -> dict[str, Any]:
         s = _fmt_ts(req.start or 0)
         e = _fmt_ts(req.end) if req.end is not None else "inf"
         cmd += ["--download-sections", f"*{s}-{e}"]
-    cp = _run(cmd + [req.url], cwd=workdir)
+    cp = _run_ytdlp(cmd + [req.url], cwd=workdir, ok=lambda cp: cp.returncode == 0 and _largest_media(Path(workdir)) is not None)
     media = _largest_media(Path(workdir))
     if cp.returncode != 0 or media is None:
         raise RuntimeError("yt-dlp audio failed: " + proxy.scrub(_tail(cp.stderr), choice.url))
@@ -439,7 +487,7 @@ def _keyframes(url: str, times: list[float], workdir: str, choice: proxy.ProxyCh
             "--download-sections", f"*{_fmt_ts(t)}-{_fmt_ts(t + 1.0)}",
             "-o", str(fdir / f"src_{i:02d}.%(ext)s"), url,
         ]
-        cp = _run(cmd, cwd=workdir, timeout=180)
+        cp = _run_ytdlp(cmd, cwd=workdir, timeout=180, ok=lambda cp: any(p.suffix not in (".part", ".ytdl") for p in fdir.glob(f"src_{i:02d}.*")))
         src = next((p for p in fdir.glob(f"src_{i:02d}.*") if p.suffix not in (".part", ".ytdl")), None)
         if src is None:
             errors.append(f"frame at {t}s: " + proxy.scrub(_tail(cp.stderr, 3), choice.url))
