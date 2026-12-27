@@ -49,6 +49,11 @@ class LiteralTests(unittest.TestCase):
         self.assertIn("0x101010", out["markdown"])
         self.assertIn("TorusKnotGeometry", out["markdown"])
 
+    def test_spoken_parameters(self):
+        segs = [{"start": 0.0, "end": 5.0, "text": "under 30 lines, repetitions as 10, hue let's just say 0.2 and 16 on detail"}]
+        params = {(p["name"], p["value"]) for p in bp.extract_literals(segs)["parameters"]}
+        self.assertEqual(params, {("repetitions", "10"), ("hue", "0.2"), ("detail", "16")})
+
     def test_keynote_not_tagged_threejs(self):
         segs = synthetic_keynote() + [{"start": 2100.0, "end": 2101.0, "text": "invite them to our block party, one shader mention"}]
         stack = bp.detect_stack({"title": "Google I/O 2026 keynote", "description": "We invite developers"}, bp._norm_segments(segs))

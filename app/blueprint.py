@@ -279,7 +279,6 @@ _TECH_TERMS: dict[str, tuple[str, ...]] = {
     "vec3": ("vec3", "vec 3", "vector3", "vector 3"),
     "vec4": ("vec4", "vec 4"),
     "smoothstep": ("smoothstep", "smooth step"),
-    "mix": ("glsl mix",),
     "clamp": ("clamp",),
     "dot product": ("dot product",),
     "Perlin noise": ("perlin", "perlin noise", "purlin noise", "pearling noise", "pearlin noise", "cnoise", "pnoise", "classic noise"),
@@ -296,7 +295,9 @@ _TECH_TERMS: dict[str, tuple[str, ...]] = {
     "ray marching": ("ray marching", "raymarching", "raymarch"),
     "SDF": ("sdf", "signed distance"),
     "Raycaster": ("raycaster", "ray caster", "ray cast", "raycast", "ray casting"),
-    "HSL": ("hsl", "hue, saturation", "hue saturation"),
+    "HSL": ("hsl", "hue, saturation", "hue saturation", "hsl to rgb", "hsltorgb"),
+    "webgl-noise": ("webgl noise", "webgl-noise", "ashima"),
+    "mix": ("mix between", "glsl mix"),
     "lerp": ("lerp",),
     "useFrame": ("useframe", "use frame"),
     "React Three Fiber": ("react three fiber", "react 3 fiber", "r3f"),
@@ -362,10 +363,12 @@ _PARAM_NAMES = (r"radius|radii|tube|tubular ?segments|radial ?segments|width ?se
                 r"octaves?|lacunarity|persistence|gain|scale|speed|opacity|roughness|metalness|metallic|size|"
                 r"width|height|depth|count|particles?|instances?|samples?|fps|frame ?rate|bitrate|crf|"
                 r"resolution|exposure|power|exponent|offset|distance|angle|rotation|position|level|iterations?|"
-                r"thickness|density|noise ?scale|elevation|displacement|bloom|u[A-Z]\w*")
+                r"thickness|density|noise ?scale|elevation|displacement|bloom|repetitions?|repeat|hue|saturation|luminance|"
+                r"lightness|brightness|delta|hover ?area|hover ?radius|u_[a-z_]+|(?-i:u[A-Z]\w*)")
 _NUM = r"-?\d+(?:\.\d+)?"
 _PARAM = re.compile(r"\b(" + _PARAM_NAMES + r")\b(?:\s+(?:to|of|at|is|as|equals?|equal to|value|be|will be|should be|"
-                    r"set to|around|about|by|with|in|=|:))*\s*[=:]?\s*(" + _NUM + r"(?:\s?[x×]\s?\d+)?)\b", re.I)
+                    r"set to|around|about|by|with|in|let's|just|say|maybe|go|is going to be|=|:))*\s*[=:]?\s*(" + _NUM + r"(?:\s?[x×]\s?\d+)?)\b", re.I)
+_PARAM_REV = re.compile(r"\b(" + _NUM + r")\s+(?:on|for)\s+(?:the\s+)?(" + _PARAM_NAMES + r")\b", re.I)
 _DIM = re.compile(r"\b(\d{2,5}\s?[x×]\s?\d{2,5})\b")
 _UNIT = re.compile(r"\b(" + _NUM + r"\s?(?:px|pixels|fps|degrees?|°|kbps|mbps|khz|hz))\b", re.I)
 _CALL = re.compile(r"\b((?:THREE\.)?[A-Z]\w+\(\s*" + _NUM + r"(?:\s*,\s*" + _NUM + r")+\s*\))")
@@ -448,6 +451,8 @@ def extract_literals(segments: list[dict[str, Any]], meta: dict[str, Any] | None
     for m in _PARAM.finditer(text):
         name = re.sub(r"\s+", " ", m.group(1).lower())
         add_param(name, m.group(2).replace(" ", ""), m)
+    for m in _PARAM_REV.finditer(text):
+        add_param(re.sub(r"\s+", " ", m.group(2).lower()), m.group(1), m)
     for m in _DIM.finditer(text):
         add_param("dimensions", m.group(1).replace(" ", ""), m)
     for m in _UNIT.finditer(text):
@@ -502,6 +507,7 @@ def _score(seg: dict[str, Any], kw: set[str]) -> float:
         score += 3
     if _STEP_CUE.search(t):
         score += 1
+    score += 1.5 * len(_TERM_RX.findall(t)) + (1.5 if _PARAM.search(t) else 0)
     if len(t) < 15:
         score -= 1
     return score
@@ -515,9 +521,31 @@ def _similar(a: set[str], b: set[str]) -> bool:
     return bool(a and b) and len(a & b) / len(a | b) >= 0.6
 
 
+def _sentences(segs: list[dict[str, Any]], target: int) -> list[dict[str, Any]]:
+    """Join short rolling-caption cues into readable sentence-sized units."""
+    out: list[dict[str, Any]] = []
+    cur: dict[str, Any] | None = None
+    for s in segs:
+        if cur is None:
+            cur = dict(s)
+        elif len(cur["text"]) + 1 + len(s["text"]) <= target and s["start"] - cur["end"] < 3:
+            cur["text"] += " " + s["text"]
+            cur["end"] = s["end"]
+        else:
+            out.append(cur)
+            cur = dict(s)
+        if cur["text"].endswith((".", "?", "!")) and len(cur["text"]) >= target // 2:
+            out.append(cur)
+            cur = None
+    if cur:
+        out.append(cur)
+    return out
+
+
 def _chapter_steps(segs: list[dict[str, Any]], per_chapter: int, max_chars: int) -> list[dict[str, Any]]:
     if not segs:
         return []
+    segs = _sentences(segs, max_chars)
     kw = set(_keywords([s["text"] for s in segs], 12))
     # one candidate per time slice so steps cover the whole chapter
     slices = max(1, per_chapter)
@@ -626,7 +654,7 @@ def build_blueprint(meta: dict[str, Any], segments: list[dict[str, Any]], *,
 
     result: dict[str, Any] = {}
     # progressively reduce detail until the markdown fits the budget
-    for per_chapter, max_chars, hint_limit in ((4, 150, 24), (3, 140, 18), (3, 110, 12), (2, 100, 8), (1, 90, 5), (1, 60, 3)):
+    for per_chapter, max_chars, hint_limit in ((6, 220, 24), (5, 180, 24), (4, 150, 24), (3, 140, 18), (3, 110, 12), (2, 100, 8), (1, 90, 5), (1, 60, 3)):
         chs = []
         for c in plan:
             in_ch = [s for s in segs if c["start"] <= s["start"] < c["end"] or (c is plan[-1] and s["start"] >= c["start"])]
