@@ -32,9 +32,9 @@ from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, field_validator
 
-from app import db, proxy, storage
+from app import apify_fallback, blueprint, db, proxy, storage
 
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.4.0"
 MAX_CLIP_SECONDS = int(os.environ.get("MAX_CLIP_SECONDS", "600"))
 MAX_HEIGHT = int(os.environ.get("MAX_HEIGHT", "1080"))
 JOB_TIMEOUT = int(os.environ.get("JOB_TIMEOUT_SECONDS", "1500"))
@@ -140,6 +140,17 @@ class WatchRequest(MediaRequest):
     frame_delivery: Literal["inline", "storage"] = Field(
         default="inline", description="inline: base64 JPEG data URIs in the response; storage: upload frames to destination.")
     destination: Destination = "none"
+
+
+class BlueprintRequest(MediaRequest):
+    lang: str | None = Field(default=None, description="Preferred transcript language, e.g. 'en' or 'tr'.")
+    goal: str | None = Field(default=None, max_length=300,
+                             description="What the user wants to build from the tutorial (optional).")
+    token_budget: int = Field(default=3500, ge=800, le=16000,
+                              description="Approximate token budget for the returned blueprint incl. the static prefix.")
+    destination: Destination = "none"
+    allow_apify_fallback: bool = Field(default=True,
+                                      description="If the normal egress fails and the server has an Apify actor configured, retry through it.")
 
 
 class ProxyCheckRequest(BaseModel):
@@ -550,6 +561,57 @@ def _watch(req: WatchRequest, workdir: str) -> dict[str, Any]:
     return result
 
 
+# ---------------------------------------------------------------- watch-to-build blueprint
+def _blueprint(req: BlueprintRequest, workdir: str) -> dict[str, Any]:
+    """Watch a tutorial and return a compact, prompt-cache-friendly Build Blueprint (no keyframe downloads)."""
+    choice = _choose(req)
+    langs = [req.lang] if req.lang else ["en"]
+    egress: dict[str, Any] = choice.public()
+    fallback_note: str | None = None
+    info: dict[str, Any] = {}
+    segs: list[dict[str, Any]] = []
+    lang: str | None = None
+    is_auto = False
+    chapters: list[dict[str, Any]] | None = None
+    try:
+        info = _probe_info(req.url, workdir, choice)
+        path, lang, is_auto = _fetch_subtitles(req.url, langs, workdir, choice, info)
+        if path is not None:
+            segs = _vtt_segments(path.read_text(encoding="utf-8", errors="replace"))
+        chapters = info.get("chapters")
+    except RuntimeError as exc:
+        fallback_note = str(exc)[:300]
+    if not segs and not info and req.allow_apify_fallback and apify_fallback.configured():
+        try:
+            fb = apify_fallback.fetch_watch(req.url, req.lang)
+            info = fb.get("meta") or {}
+            chapters = fb.get("chapters")
+            if fb.get("segments"):
+                segs = [s for s in fb["segments"] if isinstance(s, dict)]
+            elif fb.get("vtt"):
+                segs = _vtt_segments(str(fb["vtt"]))
+            egress = {"mode": "apify-residential", "actor_id": apify_fallback.status()["actor_id"]}
+            fallback_note = None
+        except apify_fallback.ApifyFallbackError as exc:
+            fallback_note = f"{fallback_note or ''} | {exc}".strip(" |")
+    if not info and not segs:
+        raise RuntimeError("could not watch video: " + (fallback_note or "no metadata or transcript"))
+    meta = _meta(info) if info else {"webpage_url": req.url}
+    out = blueprint.build_blueprint(
+        meta, segs, chapters=chapters, goal=req.goal, token_budget=req.token_budget,
+        transcript_info={"available": bool(segs), "language": lang, "auto_generated": is_auto,
+                         "segments": len(segs)},
+    )
+    out["egress"] = egress
+    if fallback_note:
+        out["warning"] = proxy.scrub(fallback_note, choice.url)
+    out["next_steps"] = {
+        "sandbox": "docker compose -f docker/sandbox/docker-compose.yml up -d (project folder mounted at /workspace/project)",
+        "inspect_moment": "use watch_video or download_clip with start/end around a step timestamp when a step is unclear",
+    }
+    return out
+
+
 # ---------------------------------------------------------------- proxy check
 def _curl_ip(args: list[str]) -> tuple[str | None, str | None]:
     cp = _run(["curl", "-fsS", "-m", "20", *args, "https://api.ipify.org"], timeout=25)
@@ -614,7 +676,7 @@ def health() -> dict[str, Any]:
         active = {"error": str(exc)}
     return {"ok": True, "service": "rota-video-plugin", "version": APP_VERSION,
             "egress": active, "js_runtime": _js_runtime(), "storage": storage.configured(),
-            "mcp_endpoint": "/mcp"}
+            "mcp_endpoint": "/mcp", "apify_fallback": apify_fallback.status()}
 
 
 @app.get("/proxy-check", operation_id="checkProxy", summary="Report the active proxy mode, direct IP and proxy IP",
@@ -635,6 +697,13 @@ def proxy_check_post(req: ProxyCheckRequest) -> dict[str, Any]:
           dependencies=[Depends(require_token)], tags=["video"])
 def watch(req: WatchRequest) -> dict[str, Any]:
     return _execute("watch", req, _watch)
+
+
+@app.post("/blueprint", operation_id="watchToBuildBlueprint",
+          summary="Watch-to-Build: turn a YouTube tutorial into a compact build blueprint for a coding agent",
+          dependencies=[Depends(require_token)], tags=["video"])
+def blueprint_route(req: BlueprintRequest) -> dict[str, Any]:
+    return _execute("blueprint", req, _blueprint)
 
 
 @app.post("/clip", operation_id="downloadClip", summary="Download a clip between start and end seconds",
@@ -719,6 +788,17 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {"name": "check_proxy",
      "description": "Report the active egress proxy mode (tailscale, byo, direct), direct IP, proxy IP and exit node status.",
      "inputSchema": {"type": "object", "properties": {**_PROXY_PROPS}}},
+    {"name": "watch_to_build_blueprint",
+     "description": "Watch-to-Build: watch a YouTube tutorial and return a compact Build Blueprint (under ~4K tokens even "
+                    "for a 35-minute video) with a static cacheable prefix, chapters, key steps with timestamps, extracted "
+                    "commands/code/settings hints, keyframe timestamps and a sandbox verification checklist. Use it instead "
+                    "of loading the full transcript when the user wants to rebuild what a tutorial shows.",
+     "inputSchema": {"type": "object", "properties": {
+         **_URL_PROP,
+         "goal": {"type": "string", "description": "What the user wants to build (optional)."},
+         "lang": {"type": "string", "description": "Preferred transcript language, e.g. en."},
+         "token_budget": {"type": "integer", "minimum": 800, "maximum": 16000, "default": 3500},
+         **_PROXY_PROPS}, "required": ["url"]}},
     {"name": "get_job",
      "description": "Get the status and result of a previous job by its id.",
      "inputSchema": {"type": "object", "properties": {"job_id": {"type": "string"}}, "required": ["job_id"]}},
@@ -757,6 +837,8 @@ def _tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             doc = _execute("clip", ClipRequest(**args), _clip)
         elif name == "download_audio":
             doc = _execute("audio", AudioRequest(**args), _audio)
+        elif name == "watch_to_build_blueprint":
+            doc = _execute("blueprint", BlueprintRequest(**args), _blueprint)
         elif name == "check_proxy":
             doc = proxy_status(args.get("proxy_mode"), args.get("proxy_url"))
         elif name == "get_job":
@@ -796,7 +878,8 @@ def _handle_rpc(msg: Any) -> dict[str, Any] | None:
             "capabilities": {"tools": {"listChanged": False}},
             "serverInfo": {"name": "rota-video-plugin", "title": "Rota Video Plugin", "version": APP_VERSION},
             "instructions": "Use watch_video to see a video's transcript and keyframes, get_transcript for text, "
-                            "download_clip / download_audio to save media, check_proxy for egress status.",
+                            "download_clip / download_audio to save media, check_proxy for egress status. "
+                            "For rebuilding a tutorial, call watch_to_build_blueprint to get a compact build plan.",
         }
     elif method == "ping":
         result = {}

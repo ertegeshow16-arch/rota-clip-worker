@@ -1,0 +1,44 @@
+# Rota Watch-to-Build sandbox (local, user-run). Hardened defaults:
+# non-root, no privilege escalation, all capabilities dropped, resource limits, no secrets.
+#
+#   docker compose -f docker/sandbox/docker-compose.yml up -d --build
+#   docker compose -f docker/sandbox/docker-compose.yml exec sandbox bash
+#
+# Put your project files in ./project (mounted at /workspace/project).
+
+name: rota-sandbox
+
+services:
+  sandbox:
+    build:
+      context: .
+      args:
+        WITH_BLENDER: ${WITH_BLENDER:-0}
+        WITH_PLAYWRIGHT: ${WITH_PLAYWRIGHT:-1}
+    image: rota-sandbox:0.4.0
+    container_name: rota-sandbox
+    # Defaults to the image user (10001). For a bind-mounted ./project, set SANDBOX_UID/SANDBOX_GID
+    # to your host user (id -u / id -g) so the sandbox can write into it.
+    user: "${SANDBOX_UID:-10001}:${SANDBOX_GID:-10001}"
+    working_dir: /workspace/project
+    privileged: false
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 512
+    mem_limit: 2g
+    cpus: 2.0
+    shm_size: 512m            # Chromium needs more than the 64 MB default
+    init: true
+    # No host networking, no docker socket, no secret environment variables.
+    environment:
+      LIBGL_ALWAYS_SOFTWARE: "1"
+      PLAYWRIGHT_BROWSERS_PATH: /opt/ms-playwright
+    volumes:
+      - ./project:/workspace/project
+    tmpfs:
+      - /tmp:rw,exec,nosuid,nodev,size=1g
+    restart: "no"
+    # Egress is needed for npm/pip installs. For untrusted tutorials, run offline instead:
+    #   network_mode: none

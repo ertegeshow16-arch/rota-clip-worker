@@ -11,3 +11,6 @@ tailscale-state/
 *.log
 .DS_Store
 node_modules/
+docker/sandbox/project/*
+!docker/sandbox/project/.gitkeep
+docker/sandbox/.env
