@@ -106,3 +106,9 @@ Token sayıları tahmindir (karakter/4), tokenizer çıktısı değildir.
 ## 6. Bilinen sınırlar
 - Blueprint sezgisel (regex + anahtar kelime) çıkarım yapar; konuşmada geçen komutları yakalar, ekranda gösterilip söylenmeyen kodu yakalayamaz. Bu durumda ajan ilgili zaman aralığı için `watch_video` çağırmalıdır.
 - Test transkripti sentetiktir: bu makineden YouTube 403 döndü ve önceki Apify çalışmasının VTT dosyası diskte yok.
+
+### v0.4.1 — korunan teknik değerler ve video kareleri
+- `blueprint.extracted_literals`: hex renkler, API/geometri/shader tanımlayıcıları ve sayısal parametreler tam transkriptten çıkarılır ve sıkıştırmada atılmaz.
+- Stack tespiti kelime sınırıyla çalışır; `three.js` için gerçek Three.js / WebGL / GLSL sinyali gerekir.
+- `POST /blueprint` ve `watch_to_build_blueprint`: `include_frames` (varsayılan false), `max_frames` (varsayılan 4, en fazla 6). Sonuçta `frames` listesi (640px JPEG data URL).
+- Apify Actor build 0.1.5 kareleri residential çıkışla çözer.

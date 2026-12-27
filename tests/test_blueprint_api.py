@@ -39,7 +39,7 @@ class BlueprintApiTests(unittest.TestCase):
         self.c = TestClient(main.app)
 
     def test_health_version(self):
-        self.assertEqual(self.c.get("/health").json()["version"], "0.4.0")
+        self.assertEqual(self.c.get("/health").json()["version"], "0.4.1")
 
     def test_requires_auth(self):
         self.assertEqual(self.c.post("/blueprint", json={"url": INFO["webpage_url"]}).status_code, 401)

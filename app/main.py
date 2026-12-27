@@ -34,7 +34,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from app import apify_fallback, blueprint, db, proxy, storage
 
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.4.1"
 MAX_CLIP_SECONDS = int(os.environ.get("MAX_CLIP_SECONDS", "600"))
 MAX_HEIGHT = int(os.environ.get("MAX_HEIGHT", "1080"))
 JOB_TIMEOUT = int(os.environ.get("JOB_TIMEOUT_SECONDS", "1500"))
@@ -148,6 +148,10 @@ class BlueprintRequest(MediaRequest):
                              description="What the user wants to build from the tutorial (optional).")
     token_budget: int = Field(default=3500, ge=800, le=16000,
                               description="Approximate token budget for the returned blueprint incl. the static prefix.")
+    include_frames: bool = Field(default=False,
+                                 description="Also return compact 640px JPEG keyframes of the tutorial as data URLs.")
+    max_frames: int = Field(default=4, ge=1, le=6,
+                            description="Number of keyframes when include_frames is true (1-6).")
     destination: Destination = "none"
     allow_apify_fallback: bool = Field(default=True,
                                       description="If the normal egress fails and the server has an Apify actor configured, retry through it.")
@@ -563,7 +567,7 @@ def _watch(req: WatchRequest, workdir: str) -> dict[str, Any]:
 
 # ---------------------------------------------------------------- watch-to-build blueprint
 def _blueprint(req: BlueprintRequest, workdir: str) -> dict[str, Any]:
-    """Watch a tutorial and return a compact, prompt-cache-friendly Build Blueprint (no keyframe downloads)."""
+    """Watch a tutorial and return a compact, prompt-cache-friendly Build Blueprint (+ optional keyframes)."""
     choice = _choose(req)
     langs = [req.lang] if req.lang else ["en"]
     egress: dict[str, Any] = choice.public()
@@ -573,6 +577,8 @@ def _blueprint(req: BlueprintRequest, workdir: str) -> dict[str, Any]:
     lang: str | None = None
     is_auto = False
     chapters: list[dict[str, Any]] | None = None
+    frames: list[dict[str, Any]] = []
+    frame_errors: list[str] = []
     try:
         info = _probe_info(req.url, workdir, choice)
         path, lang, is_auto = _fetch_subtitles(req.url, langs, workdir, choice, info)
@@ -583,7 +589,12 @@ def _blueprint(req: BlueprintRequest, workdir: str) -> dict[str, Any]:
         fallback_note = str(exc)[:300]
     if not segs and not info and req.allow_apify_fallback and apify_fallback.configured():
         try:
-            fb = apify_fallback.fetch_watch(req.url, req.lang)
+            if req.include_frames:
+                fb = apify_fallback.fetch_watch(req.url, req.lang, include_frames=True, max_frames=req.max_frames)
+            else:
+                fb = apify_fallback.fetch_watch(req.url, req.lang)
+            frames = list(fb.get("frames") or [])[:req.max_frames] if req.include_frames else []
+            frame_errors = list(fb.get("frame_errors") or [])
             info = fb.get("meta") or {}
             chapters = fb.get("chapters")
             if fb.get("segments"):
@@ -602,11 +613,22 @@ def _blueprint(req: BlueprintRequest, workdir: str) -> dict[str, Any]:
     if not info and not segs:
         raise RuntimeError("could not watch video: " + (fallback_note or "no metadata or transcript"))
     meta = _meta(info) if info else {"webpage_url": req.url}
+    if req.include_frames and egress.get("mode") != "apify-residential":
+        times = blueprint.frame_timestamps(float(meta.get("duration_seconds") or 0), chapters, req.max_frames)
+        grabbed, frame_errors = _keyframes(req.url, times, workdir, choice)
+        for f in grabbed:
+            data = f["path"].read_bytes()
+            s = int(round(f["time"]))
+            frames.append({"timestamp_sec": f["time"], "timestamp_hms": f"{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}",
+                           "bytes": len(data), "data_url": "data:image/jpeg;base64," + base64.b64encode(data).decode()})
     out = blueprint.build_blueprint(
-        meta, segs, chapters=chapters, goal=req.goal, token_budget=req.token_budget,
+        meta, segs, chapters=chapters, keyframe_times=[f["timestamp_sec"] for f in frames] or None, goal=req.goal, token_budget=req.token_budget,
         transcript_info={"available": bool(segs), "language": lang, "auto_generated": is_auto,
                          "segments": len(segs)},
     )
+    out["frames"] = frames
+    if frame_errors:
+        out["frame_errors"] = frame_errors
     out["egress"] = egress
     out["egress_source"] = egress.get("mode")
     if fallback_note:
@@ -797,13 +819,17 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {"name": "watch_to_build_blueprint",
      "description": "Watch-to-Build: watch a YouTube tutorial and return a compact Build Blueprint (under ~4K tokens even "
                     "for a 35-minute video) with a static cacheable prefix, chapters, key steps with timestamps, extracted "
-                    "commands/code/settings hints, keyframe timestamps and a sandbox verification checklist. Use it instead "
+                    "commands/code/settings hints, preserved technical literals (hex colors, API identifiers, parameters), "
+                    "keyframe timestamps and a sandbox verification checklist. Set include_frames to also get keyframe images. Use it instead "
                     "of loading the full transcript when the user wants to rebuild what a tutorial shows.",
      "inputSchema": {"type": "object", "properties": {
          **_URL_PROP,
          "goal": {"type": "string", "description": "What the user wants to build (optional)."},
          "lang": {"type": "string", "description": "Preferred transcript language, e.g. en."},
          "token_budget": {"type": "integer", "minimum": 800, "maximum": 16000, "default": 3500},
+         "include_frames": {"type": "boolean", "default": False,
+                            "description": "Also return tutorial keyframe images (640px JPEG)."},
+         "max_frames": {"type": "integer", "minimum": 1, "maximum": 6, "default": 4},
          **_PROXY_PROPS}, "required": ["url"]}},
     {"name": "get_job",
      "description": "Get the status and result of a previous job by its id.",
@@ -826,6 +852,18 @@ def _strip_inline_images(result: dict[str, Any]) -> tuple[dict[str, Any], list[d
             kfs.append(kf)
         res["keyframes"] = kfs
         result = {**result, "result": res}
+    if isinstance(res, dict) and isinstance(res.get("frames"), list) and res["frames"]:
+        res = dict(res)
+        frs = []
+        for fr in res["frames"]:
+            fr = dict(fr)
+            url = fr.pop("data_url", None)
+            if url:
+                images.append({"type": "image", "data": url.split(",", 1)[1], "mimeType": "image/jpeg"})
+                fr["image_block"] = len(images)
+            frs.append(fr)
+        res["frames"] = frs
+        result = {**result, "result": res}
     return result, images
 
 
@@ -845,6 +883,10 @@ def _tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             doc = _execute("audio", AudioRequest(**args), _audio)
         elif name == "watch_to_build_blueprint":
             doc = _execute("blueprint", BlueprintRequest(**args), _blueprint)
+            doc, images = _strip_inline_images(doc)
+            if images:
+                content = [{"type": "text", "text": json.dumps(doc, ensure_ascii=False, default=str)}] + images
+                return {"content": content, "structuredContent": doc, "isError": doc.get("status") != "done"}
         elif name == "check_proxy":
             doc = proxy_status(args.get("proxy_mode"), args.get("proxy_url"))
         elif name == "get_job":
