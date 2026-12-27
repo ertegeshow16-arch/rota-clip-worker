@@ -1,0 +1,1 @@
+"""Rota clip worker package."""

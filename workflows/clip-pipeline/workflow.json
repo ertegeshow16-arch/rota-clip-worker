@@ -1,0 +1,22 @@
+{
+  "name": "rota-clip-pipeline",
+  "description": "Build, verify and prepare the Rota Cloud Run + Tailscale exit-node clip worker for deployment.",
+  "entry": "workflow.py",
+  "args_schema": {
+    "type": "object",
+    "properties": {
+      "project_dir": {
+        "type": "string",
+        "description": "Absolute path of the rota-clip-worker checkout"
+      },
+      "allow_deploy": {
+        "type": "boolean",
+        "description": "Must stay false until Ege approves a GCP deploy",
+        "default": false
+      }
+    },
+    "required": [
+      "project_dir"
+    ]
+  }
+}

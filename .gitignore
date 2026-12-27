@@ -1,0 +1,13 @@
+.env
+.env.*
+!.env.example
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.sqlite3
+/tmp/
+tailscale-state/
+*.log
+.DS_Store
+node_modules/
